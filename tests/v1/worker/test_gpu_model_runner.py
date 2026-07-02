@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ import vllm.v1.worker.gpu_model_runner as gpu_model_runner_module
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
+    CUDAGraphMode,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -1638,3 +1640,77 @@ def test_mamba_cache_raises_when_max_num_seqs_exceeds_blocks():
 
         with pytest.raises(ValueError, match="max_num_seqs"):
             runner.initialize_kv_cache(kv_cache_config)
+
+
+@pytest.mark.skip_global_cleanup
+def test_profile_cudagraph_memory_never_negative(monkeypatch):
+    """profile_cudagraph_memory clamps free-memory increases during capture.
+
+    On UMA devices (e.g. GB10 / DGX Spark) the free-memory reading can rise
+    across a capture, which made the estimate negative and inflated the KV
+    cache budget downstream (issue #44740).
+    """
+    mib = 1 << 20
+    descs = [SimpleNamespace(num_tokens=512), SimpleNamespace(num_tokens=256)]
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(),
+        cudagraph_dispatcher=SimpleNamespace(
+            get_capture_descs=lambda: [(CUDAGraphMode.PIECEWISE, descs)],
+            cudagraph_keys={CUDAGraphMode.PIECEWISE: set()},
+            keys_initialized=True,
+        ),
+        max_model_len=1024,
+        max_num_tokens=512,
+        device="cuda",
+        lora_config=None,
+        _init_minimal_kv_cache_for_profiling=Mock(),
+        _create_encoder_cudagraph_manager=Mock(return_value=None),
+        _warmup_and_capture=Mock(),
+        _freeze_gc=Mock(return_value=nullcontext()),
+        maybe_remove_all_loras=Mock(),
+        _cleanup_profiling_kv_cache=Mock(),
+    )
+    # (free, total) readings: free memory RISES by 30 MiB across the first
+    # capture (UMA reclaim artifact, issue #44740), falls by 2 MiB on the
+    # second.
+    memory_info_values = iter(
+        [
+            (100 * mib, 256 * mib),
+            (130 * mib, 256 * mib),
+            (130 * mib, 256 * mib),
+            (128 * mib, 256 * mib),
+        ]
+    )
+
+    monkeypatch.setattr(
+        gpu_model_runner_module, "set_current_vllm_config", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module, "graph_capture", lambda device: nullcontext()
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module, "set_cudagraph_capturing_enabled", lambda _: None
+    )
+    monkeypatch.setattr(
+        gpu_model_runner_module.current_platform, "graph_pool_handle", lambda: object()
+    )
+    for wrapper_cls in (
+        gpu_model_runner_module.CUDAGraphWrapper,
+        gpu_model_runner_module.BreakableCUDAGraphWrapper,
+    ):
+        monkeypatch.setattr(wrapper_cls, "_all_instances", [])
+        monkeypatch.setattr(wrapper_cls, "clear_all_graphs", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda *a, **k: None)
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda *a, **k: next(memory_info_values)
+    )
+
+    estimate = GPUModelRunner.profile_cudagraph_memory(runner)
+
+    # The clamped first-capture sample contributes 0; the remaining graph
+    # contributes one 2 MiB per-graph sample. A negative total would inflate
+    # the KV cache budget in Worker.determine_available_memory.
+    assert estimate == 2 * mib
+    assert runner._warmup_and_capture.call_count == 2
+    runner._cleanup_profiling_kv_cache.assert_called_once()

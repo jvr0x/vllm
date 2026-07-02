@@ -6526,7 +6526,11 @@ class GPUModelRunner(
                         )
                         torch.accelerator.synchronize()
                         free_after = torch.accelerator.get_memory_info()[0]
-                        mem_samples.append(mem_before - free_after)
+                        # Clamp to >= 0 (mirrors the encoder path below): on UMA
+                        # free memory can rise across a capture, and a negative
+                        # delta would inflate the KV cache budget downstream and
+                        # risk OOM (issue #44740).
+                        mem_samples.append(max(mem_before - free_after, 0))
 
                     first_capture = mem_samples[0]
                     # Use at least 1 MiB per graph for driver overhead
